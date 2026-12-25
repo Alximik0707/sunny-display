@@ -47,7 +47,7 @@ LV_FONT_DECLARE(ru_24);
 #define NESP 8   // слоты ESP-NOW датчиков
 #define NRLY 8   // слоты ESP-NOW реле (в правилах индекс 200+слот)
 #define FW_VER "1.30"
-#define FW_FIX "5"
+#define FW_FIX "6"
 #define FW_FULL FW_VER "-fix" FW_FIX
 #define FW_BUILD __DATE__ " " __TIME__
 #define LOG_MAX_BYTES (128UL * 1024UL)   // порог ротации log.txt на SD
@@ -93,6 +93,7 @@ static bool  setupMode = false;
 static String latSaved, lonSaved;
 static int   tzSaved;
 static int   brtSaved;
+static int   nightBr = NIGHT_BR;
 static bool  autoMode = false;
 static int   sunShift = 0;
 static bool  nightOverride = false;
@@ -627,7 +628,7 @@ static bool weather_icon_visible() {
 }
 
 static int targetBrightness() {
-  if (nightOverride) return NIGHT_BR;
+  if (nightOverride) return nightBr;
   if (!autoMode) return brtSaved;
   WxData c = wxGet();
   time_t now = time(nullptr);
@@ -647,20 +648,20 @@ static int targetBrightness() {
     int nightEndMin = weekend ? (early ? 1440 + WKND_END : WKND_END) : 0;
 
     if (weekend) {
-      if (nowMin < nightEndMin) return NIGHT_BR;
+      if (nowMin < nightEndMin) return nightBr;
       int rampStart = (rise > nightEndMin ? rise : nightEndMin) - SUN_RAMP;
       if (rampStart < nightEndMin) rampStart = nightEndMin;
-      if (nowMin < rampStart) return NIGHT_BR;
+      if (nowMin < rampStart) return nightBr;
       if (nowMin < rampStart + 2 * SUN_RAMP) {
         float p = (float)(nowMin - rampStart) / (2.0f * SUN_RAMP);
-        int v = NIGHT_BR + (int)(p * (brtSaved - NIGHT_BR));
+        int v = nightBr + (int)(p * (brtSaved - nightBr));
         if (v > brtSaved) v = brtSaved;
         return v;
       }
     } else if (early) {
-      if (nowMin < rise2 - SUN_RAMP) return NIGHT_BR;
+      if (nowMin < rise2 - SUN_RAMP) return nightBr;
       float p = (float)(nowMin - (rise2 - SUN_RAMP)) / (2.0f * SUN_RAMP);
-      int v = NIGHT_BR + (int)(p * (brtSaved - NIGHT_BR));
+      int v = nightBr + (int)(p * (brtSaved - nightBr));
       if (v > brtSaved) v = brtSaved;
       return v;
     }
@@ -677,8 +678,8 @@ static int targetBrightness() {
   }
 
   if (weekend)
-    return (t.tm_hour >= 11 && t.tm_hour < NIGHT_START) ? brtSaved : NIGHT_BR;
-  return isNight() ? NIGHT_BR : brtSaved;
+    return (t.tm_hour >= 11 && t.tm_hour < NIGHT_START) ? brtSaved : nightBr;
+  return isNight() ? nightBr : brtSaved;
 }
 
 static void applyBrightness() {
@@ -689,7 +690,7 @@ static bool nightClockActive() {
   if (setupMode || ghAlarm) return false;
   if (nightOverride) return true;
   if (!autoMode) return false;
-  return (targetBrightness() <= NIGHT_BR + 1);
+  return (targetBrightness() <= nightBr + 1);
 }
 
 static uint32_t lv_tick_cb() {
@@ -2230,6 +2231,13 @@ static void handleSave() {
     brtSaved = brt;
     prefs.putInt("brt", brt);
   }
+  if (server.hasArg("nbr")) {
+    int nb = server.arg("nbr").toInt();
+    if (nb < 1) nb = 1;
+    if (nb > 50) nb = 50;
+    nightBr = nb;
+    prefs.putInt("nbr", nb);
+  }
   if (server.hasArg("auto")) { autoMode = (server.arg("auto") == "1"); prefs.putInt("auto", autoMode ? 1 : 0); }
   if (server.hasArg("shift")) {
     int sh = server.arg("shift").toInt();
@@ -2342,6 +2350,19 @@ static void handleBright() {
   brtSaved = v;
   prefs.begin(CFG_NS, false);
   prefs.putInt("brt", v);
+  prefs.end();
+  requestAutoBackup();
+  applyBrightness();
+  server.send(200, "text/plain", "ok");
+}
+
+static void handleNightBr() {
+  int v = server.arg("val").toInt();
+  if (v < 1) v = 1;
+  if (v > 50) v = 50;
+  nightBr = v;
+  prefs.begin(CFG_NS, false);
+  prefs.putInt("nbr", v);
   prefs.end();
   requestAutoBackup();
   applyBrightness();
@@ -4089,6 +4110,11 @@ static void handleSet() {
 <input type="range" name="brt" min="5" max="100" value=")rawliteral" + String(brtSaved) + R"rawliteral("
   oninput="document.getElementById('brtv').innerText=this.value"
   onchange="fetch('/bright?val='+this.value)">
+<label>Яркость ночных часов: <b id="nbrv">)rawliteral" + String(nightBr) + R"rawliteral(</b>%</label>
+<input type="range" name="nbr" min="1" max="50" value=")rawliteral" + String(nightBr) + R"rawliteral("
+  oninput="document.getElementById('nbrv').innerText=this.value"
+  onchange="fetch('/nightbr?val='+this.value)">
+<small>Так светят ночные часы, ночной режим и ночная пауза автояркости (с 23:00 до 7:00, в выходные до 11:00). Применяется сразу, без перезагрузки.</small>
 <button type="button" onclick="saveCard(this)" data-st="sss">Сохранить</button><span class="small" id="sss"></span></form></div>)rawliteral";
   server.sendContent(part);
 
@@ -4262,6 +4288,9 @@ void setup() {
   lonSaved = prefs.getString("lon", DEF_LON);
   tzSaved  = prefs.getInt("tz", DEF_TZ);
   brtSaved = prefs.getInt("brt", DEF_BRT);
+  nightBr = prefs.getInt("nbr", NIGHT_BR);
+  if (nightBr < 1) nightBr = 1;
+  if (nightBr > 50) nightBr = 50;
   autoMode = prefs.getInt("auto", 0) != 0;
   sunShift = prefs.getInt("shift", 0);
   mqttServer = prefs.getString("mqsrv", "");
@@ -4678,6 +4707,7 @@ void setup() {
   server.on("/set", handleSet);
   server.on("/save", handleSave);
   server.on("/bright", handleBright);
+  server.on("/nightbr", handleNightBr);
   server.on("/noct", handleNoct);
   server.on("/cmd", handleCmd);
   server.on("/jstatus", handleJstatus);
