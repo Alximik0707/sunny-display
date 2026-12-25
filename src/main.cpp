@@ -47,7 +47,7 @@ LV_FONT_DECLARE(ru_24);
 #define NESP 8   // слоты ESP-NOW датчиков
 #define NRLY 8   // слоты ESP-NOW реле (в правилах индекс 200+слот)
 #define FW_VER "1.30"
-#define FW_FIX "4"
+#define FW_FIX "5"
 #define FW_FULL FW_VER "-fix" FW_FIX
 #define FW_BUILD __DATE__ " " __TIME__
 #define LOG_MAX_BYTES (128UL * 1024UL)   // порог ротации log.txt на SD
@@ -1847,13 +1847,28 @@ function saveTmr(i){
     +'&cv='+encodeURIComponent(document.getElementById('tmcv'+i).value)
     +'&cc='+encodeURIComponent(document.getElementById('tmcc'+i).value)
     +'&go=1';
-  fetch('/tmrSet?'+q).then(function(r){
-    if(r.ok){location.reload();}
-    else r.text().then(function(t){ alert('Ошибка: '+t); });
-  });
+  reqSend('/tmrSet?'+q,'tmrs');
 }
 function cancelTmr(i){
-  fetch('/tmrSet?i='+i+'&go=2').then(function(r){ if(r.ok) location.reload(); });
+  reqSend('/tmrSet?i='+i+'&go=2','tmrs');
+}
+function reqSend(url,elId){
+  var s=document.getElementById(elId);
+  if(s)s.textContent='Отправка...';
+  fetch(url).then(function(r){
+    if(r.ok){location.reload();return;}
+    r.text().then(function(t){ reqErr(elId,url,t); });
+  }).catch(function(){ reqErr(elId,url,''); });
+}
+function reqErr(elId,url,txt){
+  var s=document.getElementById(elId); if(!s)return;
+  while(s.firstChild)s.removeChild(s.firstChild);
+  s.appendChild(document.createTextNode(txt?'Ошибка: '+txt+' ':'Плата не отвечает. Проверьте связь. '));
+  var b=document.createElement('button');
+  b.type='button'; b.className='ghost'; b.style.cssText='width:auto;padding:5px 10px';
+  b.textContent='Повторить';
+  b.onclick=function(){ reqSend(url,elId); };
+  s.appendChild(b);
 }
 function tmrTxt(tm){
   if(!tm)return '';
@@ -2934,7 +2949,9 @@ static String ruleInputsHtml(const String &p, bool en, int sen, int dir, float t
   b += "<label style='flex:1;min-width:130px'>При срабатывании<select id='" + p + "o'>";
   b += "<option value='1'" + String(actOn != 0 ? " selected" : "") + ">включить</option>";
   b += "<option value='0'" + String(actOn == 0 ? " selected" : "") + ">выключить</option></select></label>";
-  b += "</div></div>";
+  b += "</div>";
+  b += "<p class='small' style='margin:8px 0 0'>«Порог» — значение датчика, при котором срабатывает правило. «Ниже порога» — когда значение меньше порога, «выше порога» — когда больше. «Гистерезис» — запас для обратного действия, чтобы правило не переключалось туда-сюда.</p>";
+  b += "</div>";
   return b;
 }
 
@@ -2971,8 +2988,20 @@ static void handleTmr() {
     part += "<option value='1'" + String(tmrAct[i] == 1 ? " selected" : "") + ">Включить</option></select>";
     part += "<label class='small'>Через сколько минут (1–1440):</label><input type='number' id='tmm" + String(i) +
             "' min='1' max='1440' value='" + String(tmrMin[i] > 0 ? tmrMin[i] : 30) + "'>";
-    part += "<label class='small'>Условие: топик датчика (пусто — без условия):</label><input type='text' id='tmct" + String(i) +
-            "' value='" + htmlEsc(tmrCondT[i]) + "' placeholder='например, home/out/temp'>";
+    part += "<label class='small'>Условие: датчик (без условия — не выбирать):</label><select id='tmct" + String(i) + "'>";
+    part += "<option value=''" + String(tmrCondT[i].length() ? "" : " selected") + ">— без условия —</option>";
+    bool curFound = false;
+    for (int s = 0; s < NSEN; s++) {
+      if (!senTopic[s].length()) continue;
+      String snm = senName[s].length() ? senName[s] : (String("Датчик ") + String(s + 1));
+      bool sel = tmrCondT[i] == senTopic[s];
+      if (sel) curFound = true;
+      part += "<option value='" + htmlEsc(senTopic[s]) + "'" + String(sel ? " selected" : "") + ">" +
+              htmlEsc(snm) + " (" + htmlEsc(senTopic[s]) + ")</option>";
+    }
+    if (tmrCondT[i].length() && !curFound)
+      part += "<option value='" + htmlEsc(tmrCondT[i]) + "' selected>" + htmlEsc(tmrCondT[i]) + "</option>";
+    part += "</select>";
     part += "<div class='drow'><select id='tmcc" + String(i) + "'>";
     part += "<option value='0'" + String(tmrCondCmp[i] == 0 ? " selected" : "") + ">= равно</option>";
     part += "<option value='1'" + String(tmrCondCmp[i] == 1 ? " selected" : "") + ">&lt; меньше</option>";
@@ -2981,7 +3010,7 @@ static void handleTmr() {
     part += "<div class='sbtns'>";
     part += "<button type='button' onclick='saveTmr(" + String(i) + ")'>Запустить таймер</button>";
     if (tmrOn[i]) part += "<button type='button' class='ghost' onclick='cancelTmr(" + String(i) + ")'>Отменить таймер</button>";
-    part += "</div></div>";
+    part += "</div><p class='small' id='tmrs'></p></div>";
   } else {
     part += "<div class='card'><p class='small'>Таймер недоступен для радиодатчика — он только передаёт значение.</p></div>";
   }
@@ -3039,8 +3068,9 @@ static void handleTmr() {
   }
   part += "];var DF=" + String(freeSlot) + ";";
   part += "function drRead(p){return [document.getElementById(p+'e').checked?1:0,document.getElementById(p+'s').value,document.getElementById(p+'d').value,document.getElementById(p+'t').value,document.getElementById(p+'h').value,document.getElementById(p+'a').value,document.getElementById(p+'o').value];}";
-  part += "function drSend(R){var q='';for(var i=0;i<8;i++){q+='&r'+i+'e='+R[i][0]+'&r'+i+'s='+encodeURIComponent(R[i][1])+'&r'+i+'d='+encodeURIComponent(R[i][2])+'&r'+i+'t='+encodeURIComponent(R[i][3])+'&r'+i+'h='+encodeURIComponent(R[i][4])+'&r'+i+'a='+encodeURIComponent(R[i][5])+'&r'+i+'o='+encodeURIComponent(R[i][6]);}fetch('/saveRules?'+q).then(function(r){var s=document.getElementById('drs');if(r.ok){location.reload();}else if(s){s.textContent='Ошибка '+r.status;}}).catch(function(){var s=document.getElementById('drs');if(s)s.textContent='Ошибка сети';});}";
-  part += "function drSave(add){var R=DR.map(function(r){return r.slice();});for(var k=0;k<DM.length;k++){R[DM[k]]=drRead('x'+DM[k]);}if(add){if(DF<0){alert('Все 8 правил заняты');return;}R[DF]=drRead('n');}drSend(R);}";
+  part += "function drSend(R){var q='';for(var i=0;i<8;i++){q+='&r'+i+'e='+R[i][0]+'&r'+i+'s='+encodeURIComponent(R[i][1])+'&r'+i+'d='+encodeURIComponent(R[i][2])+'&r'+i+'t='+encodeURIComponent(R[i][3])+'&r'+i+'h='+encodeURIComponent(R[i][4])+'&r'+i+'a='+encodeURIComponent(R[i][5])+'&r'+i+'o='+encodeURIComponent(R[i][6]);}reqSend('/saveRules?'+q,'drs');}";
+  part += "function drConflict(R,C){var o=[];function ad(s){if(o.indexOf(s)<0)o.push(s);}for(var a=0;a<C.length;a++){var i=C[a];if(!R[i]||!Number(R[i][0]))continue;for(var j=0;j<8;j++){if(j==i||!R[j]||!Number(R[j][0]))continue;if(Number(R[i][5])>=0&&R[i][5]==R[j][5])ad('правила '+(i+1)+' и '+(j+1)+' управляют одним устройством');if(R[i][1]==R[j][1])ad('правила '+(i+1)+' и '+(j+1)+' следят за одним датчиком');}}return o.length?'Внимание: '+o.join('; ')+'.':'';}";
+  part += "function drSave(add){var R=DR.map(function(r){return r.slice();});for(var k=0;k<DM.length;k++){R[DM[k]]=drRead('x'+DM[k]);}if(add){if(DF<0){alert('Все 8 правил заняты');return;}R[DF]=drRead('n');}var C=DM.slice();if(add)C.push(DF);var m=drConflict(R,C);if(m&&!confirm(m+' Всё равно сохранить?'))return;drSend(R);}";
   part += "function drDel(j){if(!confirm('Убрать правило '+(j+1)+'?'))return;var R=DR.map(function(r){return r.slice();});R[j]=[0,0,0,0,0,-1,1];drSend(R);}</script>";
   part += "<p class='small'><a href='/' style='color:var(--acc)'>← Назад к статусу</a></p>";
   server.sendContent(part);
