@@ -47,7 +47,7 @@ LV_FONT_DECLARE(ru_24);
 #define NESP 8   // слоты ESP-NOW датчиков
 #define NRLY 8   // слоты ESP-NOW реле (в правилах индекс 200+слот)
 #define FW_VER "1.30"
-#define FW_FIX "2"
+#define FW_FIX "4"
 #define FW_FULL FW_VER "-fix" FW_FIX
 #define FW_BUILD __DATE__ " " __TIME__
 #define LOG_MAX_BYTES (128UL * 1024UL)   // порог ротации log.txt на SD
@@ -209,7 +209,17 @@ static bool   rlyGate[NRLY];  // слот = ворота (Открыть/Зак�
 static bool nowSendCmd(int node, int ridx, int st);
 static bool nowSendCfg(int node, int ridx, bool en, bool inv, float thr, float hys);
 static bool nowSendGate(int node, int gate, int act);
+static bool condMatch(const String &pvStr, const String &cvStr, int cmp);
 static int    scenIconIx[NSCEN];
+
+// ---------- таймеры плиток: включить/выключить через N минут и/или по условию ----------
+static int    tmrAct[NDEV];       // 1 — включить, 0 — выключить
+static int    tmrMin[NDEV];       // минут до срабатывания (0 — таймер не настроен)
+static String tmrCondT[NDEV], tmrCondV[NDEV];
+static int    tmrCondCmp[NDEV];   // 0 — равно, 1 — меньше, 2 — больше
+static bool   tmrCondOk[NDEV];    // условие сейчас выполнено (по MQTT-топику)
+static bool   tmrOn[NDEV];        // таймер запущен
+static long   tmrAt[NDEV];        // время срабатывания (unix), 0 — не запущен
 
 // ---------- оверлей «Нет сети» ----------
 static bool wifiWasConnected = false;
@@ -1063,6 +1073,11 @@ static void mqttCallback(char *topic, byte *payload, unsigned int len) {
       Serial.printf("Scen %d: условие FALSE (%s=%s)\n", i + 1, t.c_str(), p.c_str());
     }
   }
+
+  for (int i = 0; i < NDEV; i++) {
+    if (!tmrMin[i] || !tmrCondT[i].length() || t != tmrCondT[i]) continue;
+    tmrCondOk[i] = condMatch(p, tmrCondV[i], tmrCondCmp[i]);
+  }
 }
 
 static void mqttConnect() {
@@ -1824,6 +1839,32 @@ function saveNew(){
     else r.text().then(function(t){ alert(t==='nofree'?'Свободных слотов нет':'Ошибка: '+t); });
   });
 }
+function saveTmr(i){
+  var q='i='+i
+    +'&a='+encodeURIComponent(document.getElementById('tma'+i).value)
+    +'&m='+encodeURIComponent(document.getElementById('tmm'+i).value)
+    +'&ct='+encodeURIComponent(document.getElementById('tmct'+i).value)
+    +'&cv='+encodeURIComponent(document.getElementById('tmcv'+i).value)
+    +'&cc='+encodeURIComponent(document.getElementById('tmcc'+i).value)
+    +'&go=1';
+  fetch('/tmrSet?'+q).then(function(r){
+    if(r.ok){location.reload();}
+    else r.text().then(function(t){ alert('Ошибка: '+t); });
+  });
+}
+function cancelTmr(i){
+  fetch('/tmrSet?i='+i+'&go=2').then(function(r){ if(r.ok) location.reload(); });
+}
+function tmrTxt(tm){
+  if(!tm)return '';
+  var s=(tm.a?'вкл':'выкл');
+  if(tm.on){
+    if(tm.l>0)return s+' через '+tm.l+' мин';
+    if(tm.w)return s+' ждёт условие';
+    return s+' сейчас';
+  }
+  return s+' через '+tm.m+' мин';
+}
 function srcTgl(el){
   var a=el.id.substring(4);
   var s=el.value;
@@ -1867,6 +1908,8 @@ function poll(){
           } else if(vl){
             vl.textContent=j.dev[k].s<0?(j.dev[k].v||'--'):(j.dev[k].s?'ВКЛ':'ВЫКЛ');
           }
+          var te=els[i].querySelector('.tmr');
+          if(te&&j.dev[k].tm)te.textContent='⏱ '+tmrTxt(j.dev[k].tm);
         }
       }
     }
@@ -2132,6 +2175,26 @@ static bool rulePackWrite(int i) {
   String k = "R" + String(i), pk = joinSep(f, 7);
   prefs.putString(k.c_str(), pk);
   return (prefs.getString(k.c_str()) == pk);
+}
+static bool tmrPackWrite(int i) {
+  String k = "T" + String(i);
+  if (tmrMin[i] <= 0 && !tmrOn[i]) { prefs.remove(k.c_str()); return true; }
+  String f[7];
+  f[0] = String(tmrAct[i]); f[1] = String(tmrMin[i]);
+  f[2] = tmrCondT[i]; f[3] = tmrCondV[i]; f[4] = String(tmrCondCmp[i]);
+  f[5] = String(tmrOn[i] ? 1 : 0); f[6] = String(tmrAt[i]);
+  String pk = joinSep(f, 7);
+  prefs.putString(k.c_str(), pk);
+  return (prefs.getString(k.c_str()) == pk);
+}
+static bool condMatch(const String &pvStr, const String &cvStr, int cmp) {
+  char *endp = nullptr;
+  float pv = strtof(pvStr.c_str(), &endp);
+  float cv = cvStr.toFloat();
+  if (endp != pvStr.c_str() && endp && *endp == 0) {
+    return (cmp == 1) ? (pv < cv) : (cmp == 2) ? (pv > cv) : (pv == cv);
+  }
+  return (cmp == 0) && (pvStr == cvStr);
 }
 static void handleSave() {
   Serial.printf("SAVE: args=%d espnow=%d rly=%d\n", server.args(),
@@ -2690,51 +2753,81 @@ static void handleRunScen() {
   server.send(200, "text/plain", n ? "ok" : (mqtt.connected() ? "empty" : "mqtt"));
 }
 
-static void handleCmd() {
-  String vs = server.arg("v");
-  int v = vs.toInt();
-  String t, payload;
-  String is = server.arg("i");
-  if (is.length()) {
-    int i = is.toInt();
-    if (i < 0 || i >= NDEV) { server.send(400, "text/plain", "fail"); return; }
-    if (devSrc[i] == 2) {                              // радиореле — команда по радио
-      int l = devLink[i];
-      if (l < 0 || l >= NRLY || rlyNode[l] < 0) { server.send(400, "text/plain", "узел радиореле не настроен"); return; }
-      if (rlyGate[l]) {
-        if (!nowSendGate(rlyNode[l], rlyIdx[l], v ? 0 : 1)) { server.send(503, "text/plain", "ESP-NOW не готов"); return; }   // v=1 -> открыть (act 0), v=0 -> закрыть (act 1)
-        if (v) { rlyState[l] = 1; rlyPos[l] = 2; rlyMov[l] = 1; rlyDir[l] = 0; }
-        else   { rlyState[l] = 0; rlyPos[l] = 0; rlyMov[l] = 1; rlyDir[l] = 1; }
-        rlySeen[l] = true;
-        rlyMs[l]   = millis();
-        devSyncRly(l);
-        server.send(200, "text/plain", "ok");
-        return;
-      }
-      if (!nowSendCmd(rlyNode[l], rlyIdx[l], v ? 1 : 0)) { server.send(503, "text/plain", "ESP-NOW не готов"); return; }
-      if (rlyThEn[l]) {                          // ручная команда отключает термостат слота
-        rlyThEn[l] = false;
-        prefs.begin(CFG_NS, false);
-        if (!rlyPackWrite(l)) Serial.printf("SAVE: rly %d pack fail\n", l);
-        prefs.end();
-        requestAutoBackup();
-        nowSendCfg(rlyNode[l], rlyIdx[l], false, rlyThInv[l], rlyThThr[l], rlyThHys[l]);
-      }
-      rlyState[l] = v ? 1 : 0;
+static bool devExec(int i, int v, String &err) {
+  if (i < 0 || i >= NDEV) { err = "fail"; return false; }
+  if (devSrc[i] == 2) {                              // радиореле — команда по радио
+    int l = devLink[i];
+    if (l < 0 || l >= NRLY || rlyNode[l] < 0) { err = "узел радиореле не настроен"; return false; }
+    if (rlyGate[l]) {
+      if (!nowSendGate(rlyNode[l], rlyIdx[l], v ? 0 : 1)) { err = "ESP-NOW не готов"; return false; }   // v=1 -> открыть (act 0), v=0 -> закрыть (act 1)
+      if (v) { rlyState[l] = 1; rlyPos[l] = 2; rlyMov[l] = 1; rlyDir[l] = 0; }
+      else   { rlyState[l] = 0; rlyPos[l] = 0; rlyMov[l] = 1; rlyDir[l] = 1; }
       rlySeen[l] = true;
       rlyMs[l]   = millis();
       devSyncRly(l);
-      Serial.printf("CMD (ESP-NOW): узел %d вых %d = %d\n", rlyNode[l], rlyIdx[l], v ? 1 : 0);
-      server.send(200, "text/plain", "ok");
+      return true;
+    }
+    if (!nowSendCmd(rlyNode[l], rlyIdx[l], v ? 1 : 0)) { err = "ESP-NOW не готов"; return false; }
+    if (rlyThEn[l]) {                          // ручная команда отключает термостат слота
+      rlyThEn[l] = false;
+      prefs.begin(CFG_NS, false);
+      if (!rlyPackWrite(l)) Serial.printf("SAVE: rly %d pack fail\n", l);
+      prefs.end();
+      requestAutoBackup();
+      nowSendCfg(rlyNode[l], rlyIdx[l], false, rlyThInv[l], rlyThThr[l], rlyThHys[l]);
+    }
+    rlyState[l] = v ? 1 : 0;
+    rlySeen[l] = true;
+    rlyMs[l]   = millis();
+    devSyncRly(l);
+    Serial.printf("CMD (ESP-NOW): узел %d вых %d = %d\n", rlyNode[l], rlyIdx[l], v ? 1 : 0);
+    return true;
+  }
+  if (devSrc[i] == 1) { err = "радиодатчик — не кнопка"; return false; }
+  String t = cmdTopicFor(i), payload = payFor(i, v);
+  if (!t.length() || mqttServer.length() == 0 || !mqtt.connected()) { err = "fail"; return false; }
+  mqtt.publish(t.c_str(), payload.c_str());
+  Serial.printf("CMD: %s = %s\n", t.c_str(), payload.c_str());
+  return true;
+}
+
+// раз в секунду: таймеры плиток
+static void tmrTick() {
+  time_t now = time(nullptr);
+  if (now < 1700000000) return;
+  for (int i = 0; i < NDEV; i++) {
+    if (!tmrOn[i] || tmrAt[i] <= 0 || (long)now < tmrAt[i]) continue;
+    if (tmrCondT[i].length() && !tmrCondOk[i]) continue;   // ждём, пока условие станет выполнено
+    String err;
+    if (!devExec(i, tmrAct[i], err)) { tmrAt[i] = (long)now + 5; continue; }   // повторим попытку позже
+    tmrOn[i] = false;
+    tmrAt[i] = 0;
+    String nm = devLabel[i].length() ? devLabel[i] : (String("плитка ") + String(i + 1));
+    logEvent(String("Таймер: ") + nm + (tmrAct[i] ? ": вкл" : ": выкл"));
+    Serial.printf("Timer %d: %s (%s)\n", i, tmrAct[i] ? "ON" : "OFF", nm.c_str());
+    prefs.begin(CFG_NS, false);
+    if (!tmrPackWrite(i)) Serial.printf("SAVE: tmr %d pack fail\n", i);
+    prefs.end();
+    requestAutoBackup();
+  }
+}
+
+static void handleCmd() {
+  String vs = server.arg("v");
+  int v = vs.toInt();
+  String is = server.arg("i");
+  if (is.length()) {
+    int i = is.toInt();
+    String err;
+    if (!devExec(i, v, err)) {
+      int code = (err == "ESP-NOW не готов") ? 503 : 400;
+      server.send(code, "text/plain", err);
       return;
     }
-    if (devSrc[i] == 1) { server.send(400, "text/plain", "радиодатчик — не кнопка"); return; }
-    t = cmdTopicFor(i);
-    payload = payFor(i, v);
-  } else {
-    t = server.arg("t");
-    payload = vs;
+    server.send(200, "text/plain", "ok");
+    return;
   }
+  String t = server.arg("t"), payload = vs;
   if (!t.length() || mqttServer.length() == 0 || !mqtt.connected()) {
     server.send(400, "text/plain", "fail");
     return;
@@ -2760,6 +2853,198 @@ static void handleDevShow() {
 static bool devSlotEmpty(int i) {
   if (devSrc[i] != 0) return devLabel[i].length() == 0;   // радиослот занят, если есть имя
   return devLabel[i].length() == 0 && devTopic[i].length() == 0 && devCmd[i].length() == 0;
+}
+
+// ---------- таймер плитки: настройка, запуск, отмена ----------
+static void handleTmrSet() {
+  int i = server.arg("i").toInt();
+  if (i < 0 || i >= NDEV || devSlotEmpty(i)) { server.send(400, "text/plain", "нет такой плитки"); return; }
+  int go = server.arg("go").toInt();
+  if (go != 2) {
+    int m = server.arg("m").toInt();
+    if (m < 0) m = 0;
+    if (m > 1440) m = 1440;
+    time_t now = time(nullptr);
+    if (go == 1 && m <= 0) { server.send(400, "text/plain", "Укажите время в минутах"); return; }
+    if (go == 1 && now < 1700000000) { server.send(400, "text/plain", "Время ещё не синхронизировано"); return; }
+    tmrAct[i] = server.arg("a").toInt() ? 1 : 0;
+    tmrMin[i] = m;
+    tmrCondT[i] = server.arg("ct"); tmrCondT[i].trim();
+    tmrCondV[i] = server.arg("cv"); tmrCondV[i].trim();
+    tmrCondCmp[i] = server.arg("cc").toInt();
+    if (tmrCondCmp[i] < 0 || tmrCondCmp[i] > 2) tmrCondCmp[i] = 0;
+    if (!tmrCondT[i].length() || !tmrCondV[i].length()) { tmrCondT[i] = ""; tmrCondV[i] = ""; }
+    tmrCondOk[i] = false;
+    if (go == 1) {
+      tmrOn[i] = true;
+      tmrAt[i] = (long)now + (long)tmrMin[i] * 60;
+      String nm = devLabel[i].length() ? devLabel[i] : (String("плитка ") + String(i + 1));
+      logEvent(String("Таймер: ") + nm + " через " + String(tmrMin[i]) + " мин");
+      Serial.printf("Timer %d: set %s in %d min\n", i, tmrAct[i] ? "ON" : "OFF", tmrMin[i]);
+    }
+  } else {
+    tmrOn[i] = false; tmrAt[i] = 0;
+  }
+  prefs.begin(CFG_NS, false);
+  bool bad = !tmrPackWrite(i);
+  prefs.end();
+  if (bad) { server.send(500, "text/plain", "память настроек переполнена или ошибка записи"); return; }
+  requestAutoBackup();
+  server.send(200, "text/plain", "ok");
+}
+
+static String ruleInputsHtml(const String &p, bool en, int sen, int dir, float thr, float hys, int act, int actOn) {
+  String b;
+  b.reserve(1800);
+  b += "<div class='card' style='margin-top:10px'>";
+  b += "<label style='display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer'>";
+  b += "<input type='checkbox' id='" + p + "e'" + (en ? " checked" : "") + " style='width:auto'> Правило включено</label>";
+  b += "<div style='display:flex;flex-wrap:wrap;gap:14px;margin-top:12px'>";
+  b += "<label style='flex:1;min-width:170px'>Датчик<select id='" + p + "s'>";
+  for (int s = 0; s < NSEN; s++) {
+    String nm = senName[s].length() ? senName[s] : (String("Датчик ") + String(s + 1));
+    b += "<option value='" + String(s) + "'" + (sen == s ? " selected" : "") + ">" + htmlEsc(nm) + "</option>";
+  }
+  for (int e = 0; e < NESP; e++) {
+    if (espNode[e] < 0 && !espName[e].length()) continue;
+    int ix = 100 + e;
+    String nm = espName[e].length() ? espName[e] : (String("ESP-NOW ") + String(e + 1));
+    b += "<option value='" + String(ix) + "'" + (sen == ix ? " selected" : "") + ">" + htmlEsc(nm) + "</option>";
+  }
+  b += "</select></label>";
+  b += "<label style='flex:1;min-width:150px'>Условие<select id='" + p + "d'>";
+  b += "<option value='0'" + String(dir == 0 ? " selected" : "") + ">ниже порога</option>";
+  b += "<option value='1'" + String(dir == 1 ? " selected" : "") + ">выше порога</option></select></label>";
+  b += "<label style='flex:1;min-width:120px'>Порог<input type='number' step='0.1' id='" + p + "t' value='" + String(thr, 1) + "'></label>";
+  b += "<label style='flex:1;min-width:120px'>Гистерезис<input type='number' step='0.1' min='0' id='" + p + "h' value='" + String(hys, 1) + "'></label>";
+  b += "<label style='flex:1;min-width:170px'>Устройство<select id='" + p + "a'>";
+  b += "<option value='-1'" + String(act < 0 ? " selected" : "") + ">— не выбрано —</option>";
+  for (int j = 0; j < NDEV; j++) {
+    if (devSlotEmpty(j) || devSrc[j] != 0) continue;
+    String nm = devLabel[j].length() ? devLabel[j] : (String("Плитка ") + String(j + 1));
+    b += "<option value='" + String(j) + "'" + (act == j ? " selected" : "") + ">" + htmlEsc(nm) + "</option>";
+  }
+  for (int r = 0; r < NRLY; r++) {
+    if (rlyNode[r] < 0 && !rlyName[r].length()) continue;
+    int ix = 200 + r;
+    String nm = rlyName[r].length() ? rlyName[r] : (String("Реле ") + String(r + 1));
+    b += "<option value='" + String(ix) + "'" + (act == ix ? " selected" : "") + ">" + htmlEsc(nm) + "</option>";
+  }
+  b += "</select></label>";
+  b += "<label style='flex:1;min-width:130px'>При срабатывании<select id='" + p + "o'>";
+  b += "<option value='1'" + String(actOn != 0 ? " selected" : "") + ">включить</option>";
+  b += "<option value='0'" + String(actOn == 0 ? " selected" : "") + ">выключить</option></select></label>";
+  b += "</div></div>";
+  return b;
+}
+
+static void handleTmr() {
+  int i = server.arg("i").toInt();
+  if (i < 0 || i >= NDEV || devSlotEmpty(i)) { server.send(400, "text/plain", "нет такой плитки"); return; }
+  sendPageStart(3);
+  String nm = devLabel[i].length() ? devLabel[i] : (String("Плитка ") + String(i + 1));
+  time_t now = time(nullptr);
+  long left = tmrOn[i] ? (tmrAt[i] - (long)now) : 0;
+  int lm = left > 0 ? (int)((left + 59) / 60) : 0;
+  bool waitCond = tmrOn[i] && left <= 0 && tmrCondT[i].length() && !tmrCondOk[i];
+  String part;
+  part.reserve(3200);
+  part += "<h2 class='ttl'>&#9881; Настройки плитки: " + htmlEsc(nm) + "</h2>";
+  part += "<div class='card'><p class='small'>Настройки плитки в одном месте: таймер и правила. Всё хранится на плате и работает без ПК. "
+          "<a href='/dev' style='color:var(--acc)'>Плитка и её свойства →</a></p></div>";
+  if (devSrc[i] != 1) {
+    part += "<div class='card'><p class='small'>Таймер хранится на плате и сработает, даже если программа на ПК закрыта. "
+            "Если задано условие, плата подождёт, пока оно станет выполнено, и только тогда переключит плитку.</p>";
+    if (tmrOn[i]) {
+      part += "<p><b>Таймер запущен:</b> ";
+      part += String(tmrAct[i] ? "включить" : "выключить");
+      if (lm > 0) part += " через " + String(lm) + " мин";
+      else if (waitCond) part += " — ждёт условие";
+      else part += " — сейчас";
+      part += "</p>";
+    } else {
+      part += "<p class='small'>Таймер не запущен.</p>";
+    }
+    part += "<h3 style='margin:12px 0 6px'>⏱ Таймер</h3>";
+    part += "<label class='small'>Действие:</label><select id='tma" + String(i) + "'>";
+    part += "<option value='0'" + String(tmrAct[i] == 0 ? " selected" : "") + ">Выключить</option>";
+    part += "<option value='1'" + String(tmrAct[i] == 1 ? " selected" : "") + ">Включить</option></select>";
+    part += "<label class='small'>Через сколько минут (1–1440):</label><input type='number' id='tmm" + String(i) +
+            "' min='1' max='1440' value='" + String(tmrMin[i] > 0 ? tmrMin[i] : 30) + "'>";
+    part += "<label class='small'>Условие: топик датчика (пусто — без условия):</label><input type='text' id='tmct" + String(i) +
+            "' value='" + htmlEsc(tmrCondT[i]) + "' placeholder='например, home/out/temp'>";
+    part += "<div class='drow'><select id='tmcc" + String(i) + "'>";
+    part += "<option value='0'" + String(tmrCondCmp[i] == 0 ? " selected" : "") + ">= равно</option>";
+    part += "<option value='1'" + String(tmrCondCmp[i] == 1 ? " selected" : "") + ">&lt; меньше</option>";
+    part += "<option value='2'" + String(tmrCondCmp[i] == 2 ? " selected" : "") + ">&gt; больше</option></select>";
+    part += "<input type='text' id='tmcv" + String(i) + "' value='" + htmlEsc(tmrCondV[i]) + "' placeholder='значение'></div>";
+    part += "<div class='sbtns'>";
+    part += "<button type='button' onclick='saveTmr(" + String(i) + ")'>Запустить таймер</button>";
+    if (tmrOn[i]) part += "<button type='button' class='ghost' onclick='cancelTmr(" + String(i) + ")'>Отменить таймер</button>";
+    part += "</div></div>";
+  } else {
+    part += "<div class='card'><p class='small'>Таймер недоступен для радиодатчика — он только передаёт значение.</p></div>";
+  }
+
+  int devKey = -1, senKey = -1;
+  if (devSrc[i] == 0) {
+    devKey = i;
+    for (int s = 0; s < NSEN; s++)
+      if (senTopic[s].length() && senTopic[s] == devTopic[i]) { senKey = s; break; }
+  } else if (devSrc[i] == 2 && devLink[i] >= 0) {
+    devKey = 200 + devLink[i];
+  } else if (devSrc[i] == 1 && devLink[i] >= 0) {
+    senKey = 100 + devLink[i];
+  }
+  int matched[NRULE], nmatch = 0, freeSlot = -1;
+  for (int j = 0; j < NRULE; j++) {
+    if ((devKey >= 0 && ruleAct[j] == devKey) || (senKey >= 0 && ruleSen[j] == senKey)) matched[nmatch++] = j;
+    if (freeSlot < 0 && !ruleEn[j] && ruleAct[j] < 0) freeSlot = j;
+  }
+  part += "<div class='card'><h3 style='margin:0 0 4px'>&#129300; Правила</h3>";
+  part += "<p class='small'>Правило следит за датчиком: значение уходит за порог — плата включает или выключает устройство, "
+          "возвращается за порог с запасом (гистерезис) — обратное действие. Проверка раз в 15 секунд.</p>";
+  if (!nmatch) part += "<p class='small'>Для этой плитки правил пока нет.</p>";
+  for (int k = 0; k < nmatch; k++) {
+    int j = matched[k];
+    part += "<div class='small' style='display:flex;justify-content:space-between;align-items:center;margin-top:10px'><b>Правило " + String(j + 1) + "</b>"
+            "<button type='button' class='ghost' style='width:auto;padding:5px 10px' onclick='drDel(" + String(j) + ")'>Убрать</button></div>";
+    part += ruleInputsHtml("x" + String(j), ruleEn[j], ruleSen[j], ruleDir[j], ruleThr[j], ruleHys[j], ruleAct[j], ruleActOn[j]);
+  }
+  if (nmatch) part += "<div class='sbtns'><button type='button' onclick='drSave(0)'>Сохранить правила</button></div>";
+  if (freeSlot >= 0) {
+    int ns = (devSrc[i] == 1 && devLink[i] >= 0) ? 100 + devLink[i] : 0;
+    if (!(devSrc[i] == 1 && devLink[i] >= 0))
+      for (int s = 0; s < NSEN; s++)
+        if (senName[s].length() && senTopic[s].length()) { ns = s; break; }
+    int na = devKey >= 0 ? devKey : -1;
+    part += "<div class='small' style='margin-top:14px'><b>Добавить правило</b></div>";
+    part += ruleInputsHtml("n", true, ns, 0, 0, 0.5, na, 1);
+    part += "<div class='sbtns'><button type='button' onclick='drSave(1)'>Добавить правило</button></div>";
+  } else {
+    part += "<p class='small' style='margin-top:10px'>Все 8 правил уже заняты. Уберите ненужное на вкладке «Правила».</p>";
+  }
+  part += "<p class='small' id='drs'></p></div>";
+
+  part += "<script>var DR=[";
+  for (int j = 0; j < NRULE; j++) {
+    if (j) part += ",";
+    part += "[" + String(ruleEn[j] ? 1 : 0) + "," + String(ruleSen[j]) + "," + String(ruleDir[j]) + "," +
+            String(ruleThr[j], 2) + "," + String(ruleHys[j], 2) + "," + String(ruleAct[j]) + "," + String(ruleActOn[j]) + "]";
+  }
+  part += "];var DM=[";
+  for (int k = 0; k < nmatch; k++) {
+    if (k) part += ",";
+    part += String(matched[k]);
+  }
+  part += "];var DF=" + String(freeSlot) + ";";
+  part += "function drRead(p){return [document.getElementById(p+'e').checked?1:0,document.getElementById(p+'s').value,document.getElementById(p+'d').value,document.getElementById(p+'t').value,document.getElementById(p+'h').value,document.getElementById(p+'a').value,document.getElementById(p+'o').value];}";
+  part += "function drSend(R){var q='';for(var i=0;i<8;i++){q+='&r'+i+'e='+R[i][0]+'&r'+i+'s='+encodeURIComponent(R[i][1])+'&r'+i+'d='+encodeURIComponent(R[i][2])+'&r'+i+'t='+encodeURIComponent(R[i][3])+'&r'+i+'h='+encodeURIComponent(R[i][4])+'&r'+i+'a='+encodeURIComponent(R[i][5])+'&r'+i+'o='+encodeURIComponent(R[i][6]);}fetch('/saveRules?'+q).then(function(r){var s=document.getElementById('drs');if(r.ok){location.reload();}else if(s){s.textContent='Ошибка '+r.status;}}).catch(function(){var s=document.getElementById('drs');if(s)s.textContent='Ошибка сети';});}";
+  part += "function drSave(add){var R=DR.map(function(r){return r.slice();});for(var k=0;k<DM.length;k++){R[DM[k]]=drRead('x'+DM[k]);}if(add){if(DF<0){alert('Все 8 правил заняты');return;}R[DF]=drRead('n');}drSend(R);}";
+  part += "function drDel(j){if(!confirm('Убрать правило '+(j+1)+'?'))return;var R=DR.map(function(r){return r.slice();});R[j]=[0,0,0,0,0,-1,1];drSend(R);}</script>";
+  part += "<p class='small'><a href='/' style='color:var(--acc)'>← Назад к статусу</a></p>";
+  server.sendContent(part);
+  sendPageEnd();
 }
 
 // ---------- ESP-NOW: приём пакетов от узлов ----------
@@ -3174,8 +3459,11 @@ static void handleClearDev() {
   devShow[i] = true;
   devSrc[i] = 0;
   devLink[i] = -1;
+  tmrAct[i] = 0; tmrMin[i] = 0; tmrCondT[i] = ""; tmrCondV[i] = ""; tmrCondCmp[i] = 0;
+  tmrCondOk[i] = false; tmrOn[i] = false; tmrAt[i] = 0;
   prefs.begin(CFG_NS, false);
   prefs.remove(("D" + String(i)).c_str());
+  prefs.remove(("T" + String(i)).c_str());
   devOldRemove(i);
   prefs.end();
   requestAutoBackup();
@@ -3207,7 +3495,9 @@ static void devCard(int i, bool isNew) {
          "<input type='checkbox' id='dsh" + String(i) + "'" + (devShow[i] ? " checked" : "") +
          " style='width:auto;margin-left:5px' onchange='devShowChk(this," + String(i) + ")'></label>";
     b += "</div>";
-    b += "<div class='sbtns'><button type='button' class='ghost' onclick='edDev(" + String(i) + ")'>Изменить</button></div>";
+    b += "<div class='sbtns'><button type='button' class='ghost' onclick='edDev(" + String(i) + ")'>Изменить</button>";
+    if (devSrc[i] != 1) b += "<button type='button' class='ghost' onclick='location.href=\"/tmr?i=" + String(i) + "\"'>⚙ Настройки</button>";
+    b += "</div>";
     b += "<div class='sedit' id='ded" + String(i) + "' style='display:none'>";
   }
 
@@ -3375,7 +3665,18 @@ static void handleJstatus() {
     bool devG = (devSrc[i] == 2 && devLink[i] >= 0 && devLink[i] < NRLY && rlyGate[devLink[i]]);
     j += "{\"i\":" + String(i) + ",\"t\":\"" + jsonEsc(devKey(i)) + "\",\"s\":" + String(devState[i]) +
          (devG ? ",\"g\":1" : "") +
-         ",\"v\":\"" + jsonEsc(devVal[i]) + "\"}";
+         ",\"v\":\"" + jsonEsc(devVal[i]) + "\"";
+    if (tmrMin[i] > 0 || tmrOn[i]) {
+      long nowT = (long)time(nullptr);
+      long left = tmrOn[i] ? (tmrAt[i] - nowT) : 0;
+      int lm = left > 0 ? (int)((left + 59) / 60) : 0;
+      int waitCond = (tmrOn[i] && left <= 0 && tmrCondT[i].length() && !tmrCondOk[i]) ? 1 : 0;
+      j += ",\"tm\":{\"a\":" + String(tmrAct[i]) + ",\"m\":" + String(tmrMin[i]) +
+           ",\"ct\":\"" + jsonEsc(tmrCondT[i]) + "\",\"cv\":\"" + jsonEsc(tmrCondV[i]) +
+           "\",\"cc\":" + String(tmrCondCmp[i]) + ",\"on\":" + String(tmrOn[i] ? 1 : 0) +
+           ",\"w\":" + String(waitCond) + ",\"l\":" + String(lm) + "}";
+    }
+    j += "}";
   }
   String hmJ, dtJ;
   timeStrs(hmJ, dtJ);
@@ -3459,15 +3760,27 @@ static String devTileHtml(int i) {
   bool gateT = (devSrc[i] == 2 && devLink[i] >= 0 && devLink[i] < NRLY && rlyGate[devLink[i]]);
   String offCls = devShow[i] ? String("") : String(" off");
   String offTag = devShow[i] ? String("") : String("<div class='un'>не на экране</div>");
+  String tmTxt = "⏱ таймер";
+  if (tmrOn[i]) {
+    time_t nw = time(nullptr);
+    long left = tmrAt[i] - (long)nw;
+    if (left < 0) left = 0;
+    int lm = (int)((left + 59) / 60);
+    tmTxt = "⏱ " + String(tmrAct[i] ? "вкл" : "выкл");
+    if (lm > 0) tmTxt += " через " + String(lm) + " мин";
+    else if (tmrCondT[i].length() && !tmrCondOk[i]) tmTxt += " ждёт условие";
+    else tmTxt += " сейчас";
+  }
   if (devState[i] == 0 || devState[i] == 1) {
     bool on = (devState[i] == 1);
+    String tmTag = "<a href='/tmr?i=" + String(i) + "' class='un tmr' style='color:var(--acc);text-decoration:none;display:block' onclick='event.stopPropagation()'>" + tmTxt + "</a>";
     s = "<div class='tile act dev" + String(on ? " on" : "") + offCls +
         "' data-t='" + htmlEsc(devKey(i)) + "' data-i='" + String(i) +
         "' data-on='" + (on ? "1" : "0") + "' onclick='tg(this)'>"
         "<div class='ic'>" + icoSvg(devIconIx[i]) + "</div>"
         "<div class='nm'>" + htmlEsc(devLabel[i]) + "</div>" +
         "<div class='vl'>" + (gateT ? (devVal[i].length() ? htmlEsc(devVal[i]) : String("--")) : (on ? "ВКЛ" : "ВЫКЛ")) + "</div>" +
-        "<span class='sw'></span>" + offTag + "</div>";
+        "<span class='sw'></span>" + offTag + tmTag + "</div>";
   } else {
     s = "<div class='tile dev" + offCls + "' data-t='" + htmlEsc(devKey(i)) + "'>" +
         "<div class='ic'>" + icoSvg(devIconIx[i]) + "</div><div class='nm'>" + htmlEsc(devLabel[i]) + "</div>" +
@@ -3999,6 +4312,22 @@ void setup() {
       scenEnabled[i] = (f[11].toInt() != 0);
     }
   }
+  for (int i = 0; i < NDEV; i++) {
+    tmrAct[i] = 0; tmrMin[i] = 0; tmrCondT[i] = ""; tmrCondV[i] = ""; tmrCondCmp[i] = 0;
+    tmrCondOk[i] = false; tmrOn[i] = false; tmrAt[i] = 0;
+    String pk = prefs.getString(("T" + String(i)).c_str());
+    if (!pk.length() || sepCount(pk) != 6) continue;
+    String f[7];
+    splitSep(pk, f, 7);
+    tmrAct[i] = f[0].toInt() ? 1 : 0;
+    tmrMin[i] = f[1].toInt(); if (tmrMin[i] < 0 || tmrMin[i] > 1440) tmrMin[i] = 0;
+    tmrCondT[i] = f[2]; tmrCondV[i] = f[3];
+    tmrCondCmp[i] = f[4].toInt(); if (tmrCondCmp[i] < 0 || tmrCondCmp[i] > 2) tmrCondCmp[i] = 0;
+    if (!tmrCondT[i].length() || !tmrCondV[i].length()) { tmrCondT[i] = ""; tmrCondV[i] = ""; }
+    tmrOn[i] = (f[5].toInt() != 0);
+    tmrAt[i] = f[6].toInt();
+    if (tmrOn[i] && tmrAt[i] <= 0) tmrOn[i] = false;
+  }
   for (int i = 0; i < NRULE; i++) {
     String p = "r" + String(i);
     ruleEn[i]    = prefs.getInt((p + "en").c_str(), 0) != 0;
@@ -4330,6 +4659,8 @@ void setup() {
   server.on("/saveDev", handleSaveDev);
   server.on("/devShow", handleDevShow);
   server.on("/clearDev", handleClearDev);
+  server.on("/tmr", handleTmr);
+  server.on("/tmrSet", handleTmrSet);
   server.on("/saveSen", handleSaveSen);
 server.on("/saveRooms", handleSaveRooms);
   server.on("/wifiReconnect", handleWifiReconnect);
@@ -4420,6 +4751,12 @@ void loop() {
   if (millis() - lastScenMs > 15000UL) {
     lastScenMs = millis();
     scenTick();
+  }
+
+  static unsigned long lastTmrMs = 0;
+  if (millis() - lastTmrMs > 1000UL) {
+    lastTmrMs = millis();
+    tmrTick();
   }
 
   if (millis() - lastBrightMs > 30000UL) {
