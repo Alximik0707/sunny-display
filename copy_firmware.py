@@ -15,7 +15,7 @@ def copy_firmware(source, target, env):
         print("firmware.bin not found:", src)
         return
 
-    dst_dir = os.path.join("..", "firmware-bin", "v" + ver)
+    dst_dir = os.path.join("..", "firmware", "display", "v" + ver)
     os.makedirs(dst_dir, exist_ok=True)
     dst = os.path.join(dst_dir, "firmware_v" + ver + ".bin")
     shutil.copy2(src, dst)
