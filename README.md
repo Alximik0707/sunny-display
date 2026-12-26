@@ -26,11 +26,16 @@ pio run -e esp32-8048S070N
 Бинарник копируется в `../firmware/display/v<версия>/` скриптом `copy_firmware.py`.
 Текущая версия — 1.30-fix6 (см. `src/main.cpp`, `FW_VER` и `CHANGELOG.md`).
 
+Библиотека `esp32_smartdisplay` лежит в `lib/esp32_smartdisplay` (исходник 38e9eba
+с правками под Arduino 3.x: буфер framebuffer, колбэк готовности кадра). Платформа
+закреплена: `platform = espressif32@8.0.0`. Так сборка в CI совпадает со сборкой на компьютере.
+
 ## Файлы
 
 - `src/main.cpp` — основная прошивка.
 - `src/ui/` — интерфейс (сгенерирован EEZ Studio, не редактировать вручную).
 - `platformio.ini` — платы и библиотеки.
+- `lib/esp32_smartdisplay/` — исправленная библиотека дисплея.
 - `copy_firmware.py` — копирование бинарника после сборки.
 - `CHANGELOG.md` — история версий.
 
